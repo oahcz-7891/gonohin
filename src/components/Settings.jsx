@@ -26,8 +26,8 @@ export default function Settings({ onBack }) {
     }
   }
 
-  // 思考强度按当前 baseURL 识别的供应商展示对应档位
-  const thinkingOptions = (key) => getThinkingOptions(form.baseURL, form[key])
+  // 思考强度统一五档（不随供应商变化）
+  const thinkingOptions = (key) => getThinkingOptions(form[key])
 
   // 清空指定文本字段（模型 / API Key 输入框的 ✕ 按钮）
   const clearField = (key) => () => setForm((f) => ({ ...f, [key]: '' }))

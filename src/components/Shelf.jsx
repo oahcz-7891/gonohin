@@ -2,9 +2,17 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import BookCard from './BookCard'
-import { importBook, ACCEPT_EXTS } from '../lib/importBook'
+import { importBook, ACCEPT_TYPES, ACCEPT_TYPES_IOS } from '../lib/importBook'
 import { deleteBook, getCover } from '../lib/db'
 import { getProgress } from '../lib/storage'
+
+// iOS / iPadOS 判断：文件选择器会把 accept 解析成 UTI（无扩展名兜底），
+// .mobi / .azw3 没有 UTI 会整条置灰；且不设 accept 会弹出照片/拍照来源菜单。
+// iPadOS 13+ 默认自称 MacIntel，靠 maxTouchPoints 区分。
+const IS_IOS =
+  typeof navigator !== 'undefined' &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
 
 export default function Shelf({ books, onOpen, onImported, onSettings }) {
   const fileRef = useRef(null)
@@ -101,7 +109,16 @@ export default function Shelf({ books, onOpen, onImported, onSettings }) {
             </svg>
           </button>
         </div>
-        <input ref={fileRef} type="file" accept={ACCEPT_EXTS} multiple hidden onChange={handleFiles} />
+        {/* iOS 用 application/octet-stream：映射 public.data，mobi/azw3 不再置灰，
+            也不会弹照片来源菜单；类型过滤交给 importBook 的 magic+扩展名校验 */}
+        <input
+          ref={fileRef}
+          type="file"
+          accept={IS_IOS ? ACCEPT_TYPES_IOS : ACCEPT_TYPES}
+          multiple
+          hidden
+          onChange={handleFiles}
+        />
       </header>
 
       {notice && <div className={`notice notice-${notice.type}`}>{notice.text}</div>}

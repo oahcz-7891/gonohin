@@ -4,10 +4,15 @@ import ePub from 'epubjs'
 import { initMobiFixed } from './mobi'
 import './pdf.js' // 副作用：确保 pdfjs worker 已配置
 import { extractPdfMeta, renderPdfCover } from './pdf'
-import { FORMATS, FORMAT_BY_EXT, MAGIC, ACCEPT_EXTS } from './constants'
+import { FORMATS, FORMAT_BY_EXT, MAGIC, ACCEPT_EXTS, ACCEPT_TYPES, ACCEPT_TYPES_IOS } from './constants'
 import { putBook, putCover, getAllBooks } from './db'
 
-/** 读文件头部字节，按偏移识别格式 */
+/**
+ * 读文件头部字节，按偏移识别格式。
+ * 返回 FORMATS.* 或 null（既无已知魔数、扩展名也不在白名单 → 不支持）。
+ * 注意：iOS 上不设 accept（见 constants.js 的 ACCEPT_TYPES），选择器不会再帮我们过滤，
+ * 所以这里的校验是唯一的守门人 —— 不能像以前那样把未知文件一律当 TXT 收下。
+ */
 export async function detectFormat(file) {
   // 前 4KB 覆盖 PalmDB 头 + 偏移表的可变长度（BOOKMOBI 在 record0 的偏移 16 处，不固定）
   const head = new Uint8Array(await file.slice(0, 4096).arrayBuffer())
@@ -23,7 +28,7 @@ export async function detectFormat(file) {
   // 无魔数则按扩展名兜底；纯文本没有文件头特征
   const ext = (file.name.split('.').pop() || '').toLowerCase()
   if (FORMAT_BY_EXT[ext]) return FORMAT_BY_EXT[ext]
-  return FORMATS.TXT // 其余默认按纯文本处理
+  return null
 }
 
 /** 按格式提取元数据 + 封面 Blob */
@@ -79,6 +84,8 @@ async function extractMeta(format, file, blob) {
  */
 export async function importBook(file) {
   const format = await detectFormat(file)
+  if (!format) return { ok: false, reason: `不支持的格式：${file.name}` }
+  if (!file.size) return { ok: false, reason: `「${file.name}」是空文件` }
   const blob = file
 
   try {
@@ -102,4 +109,4 @@ export async function importBook(file) {
   }
 }
 
-export { ACCEPT_EXTS }
+export { ACCEPT_EXTS, ACCEPT_TYPES, ACCEPT_TYPES_IOS }

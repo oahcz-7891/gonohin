@@ -4,7 +4,7 @@
 // 所以在 touch 期间额外轮询一小段窗口，读到选区即上报（保留系统菜单，只补 AI 翻译入口）。
 // EPUB 不用本 hook——epubjs 提供内置 selected 事件（坐标换算在渲染器内做）。
 
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { CTX_MAX, CTX_RADIUS } from '../lib/constants'
 import { getFlags } from '../lib/uitest'
 
@@ -118,6 +118,9 @@ export function useSelection(onSelect) {
     // 否则新文档不会补绑（划词失效）。
     const pollFrames = setInterval(() => {
       document.querySelectorAll('iframe.trans-iframe').forEach((iframe) => {
+        // MOBI 划词模式下由 iframe 内的 SELECT_SCRIPT 独占上报：
+        // 通用监听读到的是同一份原生选区，会重复上报并把已打开的翻译弹窗打回操作条
+        if (iframe.dataset.selectionOwner === 'mobi') return
         const doc = iframe.contentDocument
         if (!doc || boundDocs.has(doc)) return
         boundDocs.add(doc)
@@ -137,15 +140,24 @@ export function useSelection(onSelect) {
 
   // 把所有已绑定文档里的选区清掉。只清状态没用：DOM 里的选区还在，
   // 轮询一读就又上报一次，操作条/遮罩会重新弹出来（见 lib/uitest.js 策略⑤）
-  return {
-    clearSelections: () => {
-      for (const doc of docsRef.current) {
-        try {
-          doc.getSelection()?.removeAllRanges()
-        } catch {
-          /* 跨域 iframe 会抛，忽略 */
-        }
+  // 清掉所有已绑定文档的选区（稳定引用，供 Reader 的 effect 依赖）
+  const clearSelections = useCallback(() => {
+    for (const doc of docsRef.current) {
+      try {
+        doc.getSelection()?.removeAllRanges()
+      } catch {
+        /* 跨域 iframe 会抛，忽略 */
       }
-    },
-  }
+    }
+    // MOBI 自绘高亮不在原生选区里，发消息让 iframe 内脚本一起清
+    document.querySelectorAll('iframe[data-selection-owner="mobi"]').forEach((iframe) => {
+      try {
+        iframe.contentWindow?.postMessage({ type: 'mobi-clear-selection' }, '*')
+      } catch {
+        /* iframe 已卸载，忽略 */
+      }
+    })
+  }, [])
+
+  return { clearSelections }
 }

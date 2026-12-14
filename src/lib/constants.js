@@ -10,14 +10,16 @@ export const DEFAULT_SETTINGS = {
   baseURL: 'https://api.deepseek.com',
   model: 'deepseek-chat',
   theme: 'dark', // dark | light | system（深色是主调色板，见 styles/global.css）
-  // 思考强度档位（auto=| off=关 | low | medium | high | max），按 baseURL 识别供应商映射
-  thinkingNormal: 'auto', // 普通翻译
-  thinkingDeep: 'auto', // 深度翻译
+  // 思考强度档位（off=关 | low | medium | high | max），统一五档、原样透传，按 baseURL 识别供应商映射
+  thinkingNormal: 'off', // 普通翻译
+  thinkingDeep: 'off', // 深度翻译
 }
 
 // OpenAI 兼容 API 预设（均为国内可直接访问的服务）
 export const API_PRESETS = [
   { name: 'DeepSeek', baseURL: 'https://api.deepseek.com', model: 'deepseek-chat' },
+  // OpenCode Go：OpenAI 兼容网关，路径为 /zen/go/v1 + /chat/completions
+  { name: 'OpenCode Go', baseURL: 'https://opencode.ai/zen/go/v1', model: 'deepseek-v4.1-flash-1017' },
   { name: '通义千问', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
   { name: 'Kimi', baseURL: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
   { name: '智谱', baseURL: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
@@ -49,3 +51,21 @@ export const MAGIC = {
 
 // 书架卡片支持的导入文件扩展名
 export const ACCEPT_EXTS = '.epub,.pdf,.mobi,.azw3,.txt'
+
+// <input type="file" accept>：扩展名 + 对应 MIME 双保险（桌面 / 安卓）。
+// 注意 iOS：Safari 的文件选择器会把 accept 里的条目解析成系统 UTI（没有扩展名兜底），
+// .mobi / .azw3 在 iOS 上没有对应 UTI —— 整条会置灰、根本点不中。
+export const ACCEPT_TYPES = [
+  ACCEPT_EXTS,
+  'application/epub+zip',
+  'application/pdf',
+  'application/x-mobipocket-ebook',
+  'application/vnd.amazon.ebook',
+  'text/plain',
+].join(',')
+
+// iOS 专用：application/octet-stream 在 iOS 上映射到 public.data（几乎所有文件都算），
+// 所以 .mobi/.azw3 不再置灰。同时它不是图片类型 —— 系统直接进「文件」App，
+// 不会弹「照片图库 / 拍照或录像 / 选取文件」的来源选择菜单。
+// 代价是选择器不再过滤类型，真正的过滤放在 importBook 的 magic + 扩展名校验里。
+export const ACCEPT_TYPES_IOS = 'application/octet-stream'

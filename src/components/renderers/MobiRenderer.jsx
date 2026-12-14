@@ -5,6 +5,7 @@ import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useSt
 import { initMobiFixed } from '../../lib/mobi'
 import { tokenizeHtml } from '../../lib/tokenize'
 import { paperColors, hexToRgba } from '../../lib/theme'
+import { CTX_MAX, CTX_RADIUS } from '../../lib/constants'
 import { getFlags } from '../../lib/uitest'
 // 诊断策略③：瞬时跳页。平滑动画/滚动惯性在 iOS 上可能吞掉手势，用瞬时跳页验证（lib/uitest.js）
 const scrollBehavior = () => (getFlags().instantScroll ? 'auto' : 'smooth')
@@ -16,8 +17,22 @@ const GAP = 40 // column-gap 固定 40px，与 step 计算一致
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v))
 
-// 分词结果按正文 HTML 缓存：同一个 combined.html 只分词一次（词典首载后 tokenize 很快）
+// 分词结果按正文 HTML 缓存：同一个 combined.html 只分词一次（词典首载后 tokenize 很快）。
+// 上限 2 本：整本书的分词 HTML 很大，iOS 上缓存多本会被系统回收内存
+const TOK_CACHE_MAX = 2
 const tokCache = new Map()
+function tokCacheGet(key) {
+  if (!tokCache.has(key)) return null
+  const v = tokCache.get(key)
+  tokCache.delete(key) // 读一次就挪到最新（LRU）
+  tokCache.set(key, v)
+  return v
+}
+function tokCacheSet(key, value) {
+  tokCache.delete(key)
+  tokCache.set(key, value)
+  while (tokCache.size > TOK_CACHE_MAX) tokCache.delete(tokCache.keys().next().value)
+}
 
 /** 从章节 HTML 中提取 body 内部内容；无 body 的碎片（KF8 章节）则原样使用 */
 function extractBody(html) {
@@ -48,6 +63,22 @@ const SELECT_SCRIPT = `
   function clearHighlight() {
     if (layer) { layer.remove(); layer = null }
   }
+  // 清掉原生选区 + 自绘高亮（父页面关闭弹窗/操作条、翻页时通过 postMessage 调用）
+  function clearSelection() {
+    try {
+      var sel = window.getSelection()
+      if (sel) sel.removeAllRanges()
+    } catch (err) {}
+    clearHighlight()
+  }
+  window.addEventListener('message', function (e) {
+    if (e.source !== window.parent) return
+    if (e.data && e.data.type === 'mobi-clear-selection') clearSelection()
+  })
+  // 拖动期间通知父页面不要吸附页码（否则会打断跨栏选择）
+  function notifySelecting(active) {
+    try { window.parent.postMessage({ type: 'mobi-selecting', active: !!active }, '*') } catch (err) {}
+  }
   // 拖动中每帧增量更新高亮：复用已有 sel-box，只增删差额，避免整层重建的 GC/重排
   function updateHighlight(range) {
     if (!layer) {
@@ -57,7 +88,9 @@ const SELECT_SCRIPT = `
     }
     var rects = range.getClientRects()
     var n = 0
-    for (var i = 0; i < rects.length; i++) {
+    // 整屏跨多行的超长选区限制绘制行数，避免每帧重建几百个盒子卡住主线程
+    var MAX_BOXES = 400
+    for (var i = 0; i < rects.length && n < MAX_BOXES; i++) {
       var r = rects[i]
       if (!r.width || !r.height) continue
       var box = layer.children[n]
@@ -151,20 +184,26 @@ const SELECT_SCRIPT = `
   }
 
   // 松手时把逐字区间的两端向外吸附到最近的整词边界：
-  // 拖动中保持逐字精确（不跨行跳整段），最后只把首尾各自扩到一个词，避免“一拖一大片”
+  // 拖动中保持逐字精确（不跨行跳整段），最后只把首尾各自扩到一个词，避免“一拖一大片”。
+  // 注意只在光标落在词中间时才扩：光标正好在词首/词尾时保持不动，
+  // 否则端点落在词边界上会把相邻的整词也吃进来（多选一个词）
   function snapWordEnds(range) {
     if (!range || range.collapsed) return range
-    var startWord = wordFromCaret({ node: range.startContainer, offset: range.startOffset })
-    if (startWord) {
-      try {
-        range.setStart(startWord.startContainer, startWord.startOffset)
-      } catch (err) {}
+    var sn = range.startContainer
+    if (sn && sn.nodeType === Node.TEXT_NODE) {
+      var so = range.startOffset
+      var sw = wordFromCaret({ node: sn, offset: so })
+      if (sw && sw.startContainer === sn && so > sw.startOffset && so < sw.endOffset) {
+        try { range.setStart(sn, sw.startOffset) } catch (err) {}
+      }
     }
-    var endWord = wordFromCaret({ node: range.endContainer, offset: range.endOffset })
-    if (endWord) {
-      try {
-        range.setEnd(endWord.endContainer, endWord.endOffset)
-      } catch (err) {}
+    var en = range.endContainer
+    if (en && en.nodeType === Node.TEXT_NODE) {
+      var eo = range.endOffset
+      var ew = wordFromCaret({ node: en, offset: eo })
+      if (ew && ew.endContainer === en && eo > ew.startOffset && eo < ew.endOffset) {
+        try { range.setEnd(en, ew.endOffset) } catch (err) {}
+      }
     }
     return range.collapsed ? null : range
   }
@@ -243,8 +282,13 @@ const SELECT_SCRIPT = `
     updateHighlight(range)
   }
 
+  // 上下文长度：与主线程 constants.js 的 CTX_MAX/CTX_RADIUS 一致。
+  // srcdoc 里没法 import，构建 srcDoc 时把数值替换进来（见 srcDoc 模板里的 __CTX_*__）
+  var CTX_MAX = __CTX_MAX__
+  var CTX_RADIUS = __CTX_RADIUS__
+  // 一页的滚动步长（列宽 + 列间距），跨栏选择结束后用它对齐整页
+  var COL_STEP = __COL_STEP__
   // 从选区向上找最近块级元素（段落），取整段文本作为翻译上下文
-  // 长度上限与主线程 constants.js 的 CTX_MAX/CTX_RADIUS 对齐（iframe 内无法 import）
   function contextFromRange(range) {
     try {
       var node = range.startContainer
@@ -256,12 +300,12 @@ const SELECT_SCRIPT = `
         block = block.parentElement
       }
       var text = (block && block.textContent ? block.textContent : '').replace(/\\s+/g, ' ').trim()
-      if (!text || text.length <= 120) return text
-      // 整段过长（如整本书一个 DIV）：以选区为中心截取左右各 60 字
+      if (!text || text.length <= CTX_MAX) return text
+      // 整段过长（如整本书一个 DIV）：以选区为中心截取左右各 CTX_RADIUS 字
       var selText = range.toString().replace(/\\s+/g, ' ').trim()
       var idx = text.indexOf(selText)
       var center = idx >= 0 ? idx : Math.floor(text.length / 2)
-      return text.slice(Math.max(0, center - 60), Math.min(text.length, center + 60))
+      return text.slice(Math.max(0, center - CTX_RADIUS), Math.min(text.length, center + CTX_RADIUS))
     } catch (err) {
       return ''
     }
@@ -279,6 +323,7 @@ const SELECT_SCRIPT = `
   var startTok = null
   var caretStart = null
   var lastRange = null
+  var downPoint = null // 按下点：拖动判定用「与落点」的累计位移
   var lastPoint = null
   var moved = false
   // iOS 优化：touchmove 只记录坐标，统一在 rAF 里更新自绘高亮（轻量合帧）；
@@ -286,24 +331,46 @@ const SELECT_SCRIPT = `
   // 松手时再一次性套用原生选区
   var pendingPoint = null
   var rafId = 0
+  // 边缘自动滚列：手指停在左右边缘时持续横向滚，支持跨栏选择
+  var autoScrollDir = 0
+  var autoScrollRaf = 0
+  var didAutoScroll = false
+  var keepUntil = 0 // 手势结束后短暂保留高亮，别被随后的自动对齐滚动清掉
+  var EDGE_ZONE = 24
 
   function begin(x, y) {
+    // 新手势先清掉上一次的选区/高亮，避免旧高亮残留
+    clearSelection()
     startTok = tokFromPoint(x, y)
     caretStart = caretFromPoint(x, y)
+    downPoint = { x: x, y: y }
     lastPoint = { x: x, y: y }
     moved = false
     lastRange = null
     pendingPoint = null
+    didAutoScroll = false
     if (rafId) {
       cancelAnimationFrame(rafId)
       rafId = 0
     }
-    clearHighlight()
+    stopAutoScroll()
+    notifySelecting(true)
     if (startTok) {
-      // 按下即预高亮这一个词，拖动时才切换成区间
-      lastRange = singleTokRange(startTok)
-      if (lastRange && !lastRange.collapsed) updateHighlight(lastRange)
+      // 按下即预高亮这一个词。不要写进 lastRange：快甩时 rAF 可能一帧都没跑，
+      // end() 会用 lastRange 兜底，写进去就只剩起始词
+      var pre = singleTokRange(startTok)
+      if (pre && !pre.collapsed) updateHighlight(pre)
     }
+  }
+
+  // 起点 → 当前点的逐字区间。起点为空（起手落在留白）时以第一个有效光标为起点
+  function rangeTo(x, y) {
+    var cur = caretFromPoint(x, y)
+    if (!cur) return null
+    if (!caretStart) caretStart = cur
+    // 始终用逐字精确区间（不用 token 整段），手指到哪选到哪，跨行也只选中经过的字符
+    var range = makeRange(caretStart, cur)
+    return range && !range.collapsed ? range : null
   }
 
   // rAF 合帧：一帧最多更新一次高亮，重活不塞进高频 move 事件
@@ -312,50 +379,123 @@ const SELECT_SCRIPT = `
     if (!pendingPoint) return
     var p = pendingPoint
     pendingPoint = null
-    if (!caretStart) return
-    var cur = caretFromPoint(p.x, p.y)
-    if (!cur) return
-    // 始终用逐字精确区间（不用 token 整段），手指到哪选到哪，跨行也只选中经过的字符
-    var range = makeRange(caretStart, cur)
-    if (!range || range.collapsed) return
+    var range = rangeTo(p.x, p.y)
+    if (!range) return
     lastRange = range
     updateHighlight(range)
   }
 
+  function stopAutoScroll() {
+    autoScrollDir = 0
+    if (autoScrollRaf) {
+      cancelAnimationFrame(autoScrollRaf)
+      autoScrollRaf = 0
+    }
+  }
+
+  // 边缘自动滚列：停在左右边缘时一帧滚一点，再按同一坐标重新取光标延长选区
+  function autoScrollStep() {
+    autoScrollRaf = 0
+    if (!autoScrollDir) return
+    var before = scroller.scrollLeft
+    scroller.scrollLeft = before + autoScrollDir * 24
+    if (scroller.scrollLeft === before) {
+      autoScrollDir = 0 // 滚到头
+      return
+    }
+    didAutoScroll = true
+    var p = pendingPoint || lastPoint
+    if (p) {
+      var range = rangeTo(p.x, p.y)
+      if (range) {
+        lastRange = range
+        updateHighlight(range)
+      }
+    }
+    autoScrollRaf = requestAnimationFrame(autoScrollStep)
+  }
+
+  function edgeDir(x) {
+    if (x < EDGE_ZONE) return -1
+    if (x > window.innerWidth - EDGE_ZONE) return 1
+    return 0
+  }
+
   function move(x, y) {
-    if (!lastPoint) return
-    if (Math.abs(x - lastPoint.x) + Math.abs(y - lastPoint.y) > 6) moved = true
+    if (!downPoint) return
+    // 用「与落点」的累计位移判定拖动。慢速拖动每次只挪 1-2px，
+    // 按单次事件位移判定会永远当成单击（iPhone 上很常见）
+    if (!moved && Math.abs(x - downPoint.x) + Math.abs(y - downPoint.y) > 6) moved = true
     lastPoint = { x: x, y: y }
     if (!moved) return
     pendingPoint = { x: x, y: y }
     if (!rafId) rafId = requestAnimationFrame(step)
+    // 手指进入左右边缘：启动自动滚列，支持选到本栏之外的文字
+    var d = edgeDir(x)
+    if (d) {
+      if (autoScrollDir !== d) {
+        autoScrollDir = d
+        if (!autoScrollRaf) autoScrollRaf = requestAnimationFrame(autoScrollStep)
+      }
+    } else {
+      stopAutoScroll()
+    }
   }
 
-  function end() {
+  function resetGesture() {
+    startTok = null
+    caretStart = null
+    lastRange = null
+    downPoint = null
+    lastPoint = null
+    moved = false
+    pendingPoint = null
+    didAutoScroll = false
+  }
+
+  function end(x, y, cancelled) {
     if (rafId) {
       cancelAnimationFrame(rafId)
       rafId = 0
     }
+    stopAutoScroll()
     pendingPoint = null
+    if (cancelled) {
+      // touchcancel（系统接管手势/来电等）只清理，不上报，否则会误弹操作条
+      clearSelection()
+      resetGesture()
+      notifySelecting(false)
+      return
+    }
+    // 跨栏选择结束后把列对齐到整页（自动滚列只差 0-24px），避免停在半列
+    if (didAutoScroll && COL_STEP > 0) {
+      scroller.scrollLeft = Math.round(scroller.scrollLeft / COL_STEP) * COL_STEP
+      keepUntil = Date.now() + 800 // 对齐产生的 scroll 事件别把刚选的高亮清掉
+    }
+    // 用松手坐标同步算一次区间：快甩时 rAF 可能一帧都没跑，
+    // 只用拖动过程中的 lastRange 会漏掉最后一截，甚至只剩起始词
     var range = null
-    if (moved && lastRange) {
-      // 拖动：逐字区间已精确，松手时把两端向外吸附到整词边界
-      range = snapWordEnds(cloneRange(lastRange))
-    } else if (startTok) {
+    if (moved) {
+      if (x != null && y != null) range = rangeTo(x, y)
+      if (!range) range = lastRange
+      if (range) range = snapWordEnds(cloneRange(range))
+    }
+    if (!range && startTok) {
       // 有 kuromoji 词：单击 = 整词
       range = singleTokRange(startTok)
-    } else if (caretStart) {
+    }
+    if (!range && caretStart) {
       // 未命中 .tok（纯英文/数字等）：单击也按 Intl.Segmenter 选一个词
       range = wordFromCaret(caretStart)
     }
     if (range && !range.collapsed) {
       applyRange(range)
       report(range)
+    } else {
+      clearSelection()
     }
-    startTok = null
-    caretStart = null
-    lastRange = null
-    lastPoint = null
+    resetGesture()
+    notifySelecting(false)
   }
 
   function onDown(e) {
@@ -364,18 +504,25 @@ const SELECT_SCRIPT = `
     begin(t ? t.clientX : e.clientX, t ? t.clientY : e.clientY)
   }
   function onMove(e) {
+    // touch-action:none 之外再兜一层，防止 iOS 把拖动判成滚动/回弹
+    if (e.cancelable) e.preventDefault()
     var t = e.touches && e.touches[0]
     move(t ? t.clientX : e.clientX, t ? t.clientY : e.clientY)
   }
   function onUp(e) {
     e.preventDefault()
-    end()
+    var t = e.changedTouches && e.changedTouches[0]
+    // touchend 的最终坐标必须用上：拖动过程中最后一帧可能还没跑
+    end(t ? t.clientX : e.clientX, t ? t.clientY : e.clientY, false)
+  }
+  function onCancel() {
+    end(0, 0, true)
   }
 
   document.addEventListener('touchstart', onDown, { passive: false })
   document.addEventListener('touchmove', onMove, { passive: false })
   document.addEventListener('touchend', onUp, { passive: false })
-  document.addEventListener('touchcancel', onUp, { passive: false })
+  document.addEventListener('touchcancel', onCancel, { passive: false })
   document.addEventListener('mousedown', function (e) {
     if (e.button !== 0) return
     onDown(e)
@@ -385,7 +532,11 @@ const SELECT_SCRIPT = `
     if (e.button !== 0) return
     onUp(e)
   })
-  scroller.addEventListener('scroll', clearHighlight, { passive: true })
+  scroller.addEventListener('scroll', function () {
+    // 自动滚列时高亮由 autoScrollStep 维护；手势刚结束的对齐滚动也要保留选区
+    if (autoScrollDir || Date.now() < keepUntil) return
+    clearSelection()
+  }, { passive: true })
 })()
 </script>`
 
@@ -414,6 +565,8 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
   const needsRestoreRef = useRef(true)
   const initialPageRef = useRef(progress?.pageIndex ?? null)
   const initialRatioRef = useRef(progress?.pageIndex == null ? (progress?.percentage ?? 0) : null)
+  // iframe 正在拖动选词：暂停整页吸附，避免滚动位置被拉走打断跨栏选择
+  const selectingRef = useRef(false)
 
   // 1. 初始化解析器
   useEffect(() => {
@@ -475,7 +628,7 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
       setTokPending(false)
       return
     }
-    const cached = tokCache.get(combined.html)
+    const cached = tokCacheGet(combined.html)
     if (cached) {
       setTokHtml(cached)
       setTokPending(false)
@@ -487,7 +640,7 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
       try {
         const html = await tokenizeHtml(combined.html)
         if (!alive) return
-        tokCache.set(combined.html, html)
+        tokCacheSet(combined.html, html)
         setTokHtml(html)
       } catch {
         // 分词失败（词典下载失败等）则维持原文，SELECT_SCRIPT 会走 Intl.Segmenter 回退
@@ -532,6 +685,12 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
     const selBox = hexToRgba(paper.accent, 0.28)
     const cssLinks = combined.css.map((href) => `<link rel="stylesheet" href="${href}">`).join('\n')
     const bodyHtml = selectMode && tokHtml ? tokHtml : combined.html
+    // srcdoc 里的脚本拿不到主线程常量，构建时把当前值注入
+    const selectScript = selectMode
+      ? SELECT_SCRIPT.replace('__CTX_MAX__', String(CTX_MAX))
+          .replace('__CTX_RADIUS__', String(CTX_RADIUS))
+          .replace('__COL_STEP__', String(colWidth + GAP))
+      : ''
     return `<!DOCTYPE html><html><head><meta charset="utf-8">${cssLinks}
 <style>
   html,body{width:100%;height:100%;margin:0;padding:0;overflow:hidden;overscroll-behavior:none}
@@ -549,7 +708,7 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
   .tok:hover{background:${tokHover};border-radius:3px}
   .sel-layer{position:absolute;inset:0;pointer-events:none;z-index:3}
   .sel-box{position:absolute;background:${selBox};border-radius:2px}
-</style></head><body><div class="mobi-scroll"><div class="mobi-cols">${bodyHtml}</div></div>${selectMode ? SELECT_SCRIPT : ''}</body></html>`
+</style></head><body><div class="mobi-scroll"><div class="mobi-cols">${bodyHtml}</div></div>${selectScript}</body></html>`
     // theme 不在回调里出现，但必须留着：纸面色是从 CSS 变量读的，
     // 主题一变变量就变，theme 是通知「该重算颜色」的唯一信号
   }, [combined, colWidth, padX, fontSize, theme, selectMode, tokHtml]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -579,14 +738,20 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
   useEffect(() => {
     const onMessage = (e) => {
       if (e.source !== frameRef.current?.contentWindow) return
-      if (e.data?.type !== 'mobi-selection') return
+      const data = e.data
+      if (!data) return
+      if (data.type === 'mobi-selecting') {
+        selectingRef.current = !!data.active
+        return
+      }
+      if (data.type !== 'mobi-selection') return
       const frameRect = frameRef.current?.getBoundingClientRect()
       if (!frameRect) return
       onSelection?.({
-        text: e.data.text,
-        context: e.data.context || '',
-        x: e.data.x + frameRect.left,
-        y: e.data.y + frameRect.top,
+        text: data.text,
+        context: data.context || '',
+        x: data.x + frameRect.left,
+        y: data.y + frameRect.top,
         fromTouch: true,
       })
     }
@@ -601,6 +766,7 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
     if (!doc || !colWidth) return
     const scroller = doc.querySelector('.mobi-scroll')
     if (!scroller) return
+    selectingRef.current = false // 新文档：上一次（可能被中断的）拖动状态作废
     const step = colWidth + GAP
     let raf = 0
     let snapTimer = 0
@@ -632,7 +798,7 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
     }
 
     const onScroll = () => {
-      doc.querySelector('.sel-layer')?.remove()
+      // 自绘高亮由 iframe 内的 scroll 监听清理（自动滚列时要保留），这里不要抢着删
       cancelAnimationFrame(raf)
       raf = requestAnimationFrame(() => {
         if (frameRef.current?.contentDocument !== doc) return
@@ -646,6 +812,7 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
     }
     const snapToPage = () => {
       if (frameRef.current?.contentDocument !== doc) return
+      if (selectingRef.current) return // 正在拖动选词，别把滚动位置吸走
       const totalPages = Math.max(1, Math.round(scroller.scrollWidth / step))
       const intended = navTargetRef.current
       const page =
@@ -720,9 +887,11 @@ export default function MobiRenderer({ ref, book, progress, fontSize, selectMode
             </div>
           )}
           {/* 未完成页码恢复前隐藏，避免闪到第一页；恢复后由 measure() 置 ready 再显示 */}
+          {/* 划词模式下 iframe 内 SELECT_SCRIPT 独占上报，通用 useSelection 会跳过它 */}
           <iframe
             ref={frameRef}
             className="trans-iframe mobi-frame"
+            data-selection-owner={selectMode ? 'mobi' : undefined}
             srcDoc={srcDoc}
             sandbox="allow-same-origin allow-scripts"
             onLoad={handleFrameLoad}

@@ -51,6 +51,8 @@ export default function Reader({ book, onBack }) {
   // 与 --page-zone 不一致），用来把翻页热区收窄到「刚好到文字边缘」，避免热区压字
   const [navZone, setNavZone] = useState(null)
   const [selection, setSelection] = useState(null) // { text, context, x, y } → 划词翻译弹窗
+  // 与 selection 同步的最新选区：用于识别同一选区的重复上报（MOBI iframe 通道 + 通用监听）
+  const selRef = useRef(null)
   const [translateOpen, setTranslateOpen] = useState(false) // 触屏：点“翻译（AI）”后再打开弹窗
   const [deepMode, setDeepMode] = useState(false) // 触屏：点“深度翻译”以普通流式打开（思考强度走深度档）
   const [copied, setCopied] = useState(false) // 复制成功后的短暂反馈
@@ -107,12 +109,18 @@ export default function Reader({ book, onBack }) {
     if (!sel) return
     const text = (sel.text || '').trim()
     if (!text || PUNCT_ONLY_RE.test(text)) {
+      selRef.current = null
       setSelection(null)
       setTranslateOpen(false)
       return
     }
     // 刚关掉弹窗/操作条后的同一选区重放要忽略，避免“点外部关闭 → 又弹回来”
     if (Date.now() < suppressUntilRef.current) return
+    // 同一选区被重复上报（如 selectionchange 迟到 250ms）时不能重置状态：
+    // 否则用户已经点开的翻译弹窗会被打回操作条
+    const prev = selRef.current
+    if (prev && prev.text === text && Math.abs(prev.x - sel.x) < 4 && Math.abs(prev.y - sel.y) < 4) return
+    selRef.current = sel
     setSelection(sel)
     setTranslateOpen(false) // 新选区出现时回到“复制 / 翻译”操作条
     setDeepMode(false)
@@ -260,6 +268,7 @@ export default function Reader({ book, onBack }) {
   // 翻页后清掉旧选区和操作条，避免停留在错误位置
   useEffect(() => {
     setActionsClosing(false)
+    selRef.current = null
     setSelection(null)
     setTranslateOpen(false)
   }, [status?.pageIndex])
@@ -268,8 +277,10 @@ export default function Reader({ book, onBack }) {
   const closeActions = () => {
     if (actionsClosing) return
     suppressSelection() // 关闭后短暂忽略旧选区重放，避免 TXT/PDF 下刚关又弹回来
+    clearSelections() // 同时清掉 MOBI iframe 内的自绘高亮，否则关闭后高亮还留在正文上
     setActionsClosing(true)
     actionsCloseTimerRef.current = setTimeout(() => {
+      selRef.current = null
       setSelection(null)
       setTranslateOpen(false)
       setActionsClosing(false)
@@ -452,7 +463,15 @@ export default function Reader({ book, onBack }) {
       </footer>
 
       {selection && !IS_TOUCH && (
-        <TranslationPopup {...selection} onBackdropPress={suppressSelection} onClose={() => setSelection(null)} />
+        <TranslationPopup
+          {...selection}
+          onBackdropPress={suppressSelection}
+          onClose={() => {
+            clearSelections()
+            selRef.current = null
+            setSelection(null)
+          }}
+        />
       )}
 
       {selection && IS_TOUCH && !translateOpen && (
@@ -502,6 +521,8 @@ export default function Reader({ book, onBack }) {
           mode={deepMode ? 'deep' : 'normal'}
           onBackdropPress={suppressSelection}
           onClose={() => {
+            clearSelections()
+            selRef.current = null
             setSelection(null)
             setTranslateOpen(false)
           }}

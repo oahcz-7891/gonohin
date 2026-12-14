@@ -286,7 +286,7 @@ buildMessages(text, context) → messages
 
 > ⚠️ 改这里的任何文字后，必须把 `cache.js` 的 `PROMPT_VERSION` **+1**。
 
-每个请求体会额外追加 `thinkingBody(settings, level)`（见 `lib/thinking.js`）：`level='auto'` 时为空对象（不传思考参数，跟随模型默认）；否则按供应商映射出 `thinking` / `reasoning_effort` / `enable_thinking` 等字段。
+每个请求体会额外追加 `thinkingBody(settings, level)`（见 `lib/thinking.js`）：档位为 `off / low / medium / high / max` 五档，原样透传给服务端、由其官方映射兜底；按 baseURL 识别供应商后映射出 `thinking` / `reasoning_effort` / `enable_thinking` 等字段。旧配置里残留的 `level='auto'` 仍按空对象处理（不传参数）。
 
 ### 9.2 `translateStream` — 普通翻译（单次流式）
 
@@ -346,7 +346,7 @@ translateDeep(text, context, settings, signal, opts)
 ### 11.2 设置 —— `Settings.jsx`
 
 - `form` 初始 `getSettings()`；`applyPreset` 从 `API_PRESETS` 填充 baseURL+model。
-- 思考强度：普通翻译 / 深度翻译各一个下拉（`thinkingNormal` / `thinkingDeep`），档位选项与提示按当前 baseURL 识别的供应商展示（见 `lib/thinking.js`）。
+- 思考强度：普通翻译 / 深度翻译各一个下拉（`thinkingNormal` / `thinkingDeep`），统一 `off / low / medium / high / max` 五档、默认 `off`，选项不随供应商变化；提示文案按当前 baseURL 识别的供应商展示（见 `lib/thinking.js`）。
 - 顶栏通栏并吸顶（`position: sticky`），内容区 `.settings-body` 居中限宽；模型 / API Key 输入框带 ✕ 清除按钮。
 - `testConnection()`：非流式 `max_tokens:1`，`{ok, message}`。
 - 存 `localStorage`，浏览器直连 API，不经过任何服务器。
@@ -368,7 +368,7 @@ translateDeep(text, context, settings, signal, opts)
 | `API_PRESETS` | 设置页的服务商预设 | 增删改预设 |
 | `DEFAULT_SETTINGS` | 默认 baseURL（DeepSeek）/ model / theme | 首次打开默认值 |
 | `MAX_SOURCE_LEN` (TranslationPopup) | 弹窗原文显示截断长度 2000 | 只影响弹窗显示 |
-| `PROVIDER_THINKING` / `buildThinkingParams` (thinking) | 思考强度档位与供应商→请求体字段映射 | 新增/调整思考档位、改动各供应商字段映射 |
+| `PROVIDER_THINKING` / `buildThinkingParams` (thinking) | 思考强度五档与供应商→请求体字段映射 | 改动各供应商字段映射 |
 | `PROMPT_VERSION` (cache) | 缓存版本号 | **改 prompt 后必须 +1** |
 | `PUNCT_ONLY_RE` (Reader) | 纯标点/空白选区丢弃 | 划词过滤 |
 
